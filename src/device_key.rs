@@ -236,7 +236,7 @@ pub fn create_os_protected_device_key() -> Result<DeviceKeyIdentity> {
     macos::create()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn create_os_protected_device_key() -> Result<DeviceKeyIdentity> {
     bail!("rcodex device keys currently require macOS Security.framework")
 }
@@ -246,7 +246,7 @@ pub fn sign_with_os_protected_device_key(key_id: &str, payload: &[u8]) -> Result
     macos::sign(key_id, payload)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn sign_with_os_protected_device_key(_key_id: &str, _payload: &[u8]) -> Result<Vec<u8>> {
     bail!("rcodex device keys currently require macOS Security.framework")
 }
@@ -256,7 +256,71 @@ pub fn delete_os_protected_device_key(key_id: &str) -> Result<()> {
     macos::delete(key_id)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn delete_os_protected_device_key(_key_id: &str) -> Result<()> {
     bail!("rcodex device keys currently require macOS Security.framework")
 }
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use anyhow::{Context, ensure};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    fn worker(op: &str, id: &str, data: &[u8]) -> Result<Vec<u8>> {
+        let python = std::env::var_os("RCODEX_PYTHON").unwrap_or_else(|| "/usr/bin/python3".into());
+        ensure!(
+            std::path::Path::new(&python).is_absolute(),
+            "use an absolute RCODEX_PYTHON"
+        );
+        for var in [
+            "RCODEX_PKCS11_MODULE",
+            "RCODEX_TOKEN_LABEL",
+            "RCODEX_PIN_FILE",
+        ] {
+            ensure!(
+                std::env::var_os(var).is_some_and(|s| !s.is_empty()),
+                "Linux hardware token requires {var}"
+            );
+        }
+        let mut child = Command::new(python)
+            .args(["-I", "-c", include_str!("linux_key.py"), op, id])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("start PKCS#11 worker")?;
+        let written = child.stdin.take().unwrap().write_all(data);
+        let output = child.wait_with_output()?;
+        ensure!(
+            output.status.success(),
+            "Linux PKCS#11 {op} failed; check hardware token, permissions and python-pkcs11"
+        );
+        written?;
+        Ok(output.stdout)
+    }
+    pub fn create_os_protected_device_key() -> Result<DeviceKeyIdentity> {
+        let key_id = format!("rcodex_osn_{}", uuid::Uuid::new_v4().simple());
+        let der = worker("create", &key_id, &[])?;
+        if der.len() != 91 || !der.starts_with(&P256_SPKI_PREFIX) || der[26] != 4 {
+            delete_os_protected_device_key(&key_id)?;
+            bail!("invalid P-256 public key")
+        }
+        Ok(DeviceKeyIdentity {
+            key_id,
+            algorithm: "ecdsa_p256_sha256".into(),
+            protection_class: "os_protected_nonextractable".into(),
+            public_key_spki_der_base64: STANDARD.encode(der),
+        })
+    }
+    pub fn sign_with_os_protected_device_key(id: &str, data: &[u8]) -> Result<Vec<u8>> {
+        worker("sign", id, data)
+    }
+    pub fn delete_os_protected_device_key(id: &str) -> Result<()> {
+        worker("delete", id, &[]).map(|_| ())
+    }
+}
+#[cfg(target_os = "linux")]
+pub use linux::*;

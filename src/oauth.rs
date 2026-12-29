@@ -228,7 +228,33 @@ fn random_base64url(length: usize) -> String {
 fn open_browser(url: &Url) -> Result<()> {
     #[cfg(target_os = "macos")]
     let status = Command::new("open").arg(url.as_str()).status();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let status = {
+        // A managed VM may use an approved browser launcher sharing loopback.
+        let launcher = std::env::var_os("RCODEX_BROWSER");
+        if let Some(path) = launcher {
+            if !std::path::Path::new(&path).is_absolute() {
+                bail!("RCODEX_BROWSER must be an absolute executable path");
+            }
+            Command::new(path)
+                .arg(url.as_str())
+                .stdout(std::process::Stdio::null())
+                .status()
+        } else {
+            if std::env::var_os("DISPLAY").is_none()
+                && std::env::var_os("WAYLAND_DISPLAY").is_none()
+            {
+                bail!(
+                    "interactive enrollment needs a browser sharing the VM loopback; set RCODEX_BROWSER to a trusted launcher"
+                );
+            }
+            Command::new("xdg-open")
+                .arg(url.as_str())
+                .stdout(std::process::Stdio::null())
+                .status()
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let status = Command::new("xdg-open").arg(url.as_str()).status();
     let status = status.context("open remote-control authorization in browser")?;
     if !status.success() {
